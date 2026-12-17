@@ -1,61 +1,100 @@
-"""Small keyword search over FAQs. Deterministic and explainable on purpose.
+"""Conservative keyword search for a small, curated FAQ collection.
 
-A query only matches when it shares a meaningful word with an FAQ: "how do I ..."
-alone matches nothing, so an unrelated question gets no results instead of a guess.
+Use the same topic vocabulary on questions and queries. Terms such as "session",
+"policy" and "coach" provide context but cannot produce a result on their own.
+Answers contain incidental mentions of other topics, so never rank by answer text.
 """
 import re
 
-STOPWORDS = set("""
-a an the is are was were be been am do does did can could will would should shall may might must
-i me my we our you your he she it they them his her its their this that these those there here
-what when where which who whom why how whether if then than so to of in on at for from by with about
-into as and or but not no any some get got have has had want need please tell know let much many
-""".split())
-
-# Words people use that the FAQ text phrases differently.
-SYNONYMS = {
-    "program": "programme", "holiday": "break", "holidays": "break", "vacation": "break",
-    "christmas": "break", "fee": "payment", "fees": "payment", "pay": "payment",
-    "price": "payment", "cost": "payment", "emi": "instalments", "money": "refund",
-    "move": "reschedule", "postpone": "reschedule", "rebook": "reschedule",
-    "duration": "long", "minutes": "long", "skip": "miss", "missed": "miss", "absent": "miss",
-    "privacy": "protected", "install": "download", "college": "university",
-    "brother": "sibling", "sister": "sibling", "pause": "paused",
+# Map alternate wording to words found in FAQ questions. No ids or policy answers here.
+ALIASES = {
+    "reschedule": "reschedules rescheduled rescheduling postpone rebook",
+    "refund": "refunds refundable reimbursement",
+    "miss": "misses missing missed skip skipped absent",
+    "long": "duration length minutes lasts",
+    "change": "switch switching replace changing different",
+    "contact": "reach message messaging touch",
+    "progress": "tracking tracked",
+    "report": "reports",
+    "download": "install downloading",
+    "workshop": "workshops",
+    "pause": "paused pausing freeze",
+    "roadmap": "roadmaps milestones milestone",
+    "payment": "pay payments paying upi instalments installments emi cards banking",
+    "sibling": "siblings brother sister",
+    "discount": "discounts",
+    "retention": "renewal",
+    "break": "winter holiday holidays vacation christmas",
+    "data": "privacy protected protection",
+    "escalation": "escalations sla",
+    "support": "helpdesk",
+    "certificate": "certificates certification",
+    "university": "college universities",
+    "programme": "program alcovia course",
+    "mentor": "mentors",
+    "session": "sessions appointment appointments",
+    "coach": "coaches",
 }
-
-# Words in many questions; they help a match but should not decide it on their own.
-GENERIC = {"programme", "session", "mentor", "coach", "student"}
-
-
-def _stem(word: str) -> str:
-    for suffix in ("ing", "ed", "es", "s"):
-        if len(word) > 4 and word.endswith(suffix):
-            return word[: -len(suffix)]
-    return word
+CANONICAL = {word: topic for topic, words in ALIASES.items() for word in words.split()}
+TOPICS = set(ALIASES) - {"session", "mentor", "coach", "programme"}
 
 
-def tokens(text: str) -> set:
-    out = set()
-    for raw in re.findall(r"[a-z0-9]+", text.lower()):
-        if raw in STOPWORDS:
-            continue
-        out.add(_stem(SYNONYMS.get(raw, raw)))
-    return out
+def _topics(text):
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    terms = {CANONICAL.get(word, word) for word in words}
+    topics = terms & TOPICS
+    if {"money", "back"} <= terms:
+        topics.add("refund")
+    if {"second", "child"} <= terms:
+        topics.add("sibling")
+    if "retention" in terms:
+        # A retention request must never fall back to a sibling offer.
+        return {"retention"}
+    if "coach" not in terms:
+        topics.discard("contact")
+    if terms & {"move", "moving", "moved", "shift", "change"} and terms & {"session", "time", "timing", "date"}:
+        topics.discard("change")
+        topics.add("reschedule")
+    if "mentor" not in terms:
+        topics.discard("change")
+    if "last" in terms and "how" in terms:
+        topics.add("long")
+    if "session" in terms and terms & {"notice", "advance"} and "miss" not in terms:
+        topics.add("reschedule")
+    if not terms & {"session", "mentor", "check"} or topics & {"reschedule", "change"}:
+        topics.discard("long")
+    if "refund" in topics:
+        topics.discard("payment")
+    if "whatsapp" in terms and terms & {"hours", "timings", "time", "open", "available"}:
+        topics.add("support")
+    if "app" in terms and terms & {"link", "get", "find"} and "contact" not in topics:
+        topics.add("download")
+    if "university" in terms and not terms & {"applications", "application", "apply", "applying", "profile"}:
+        topics.discard("university")
+    if "report" in topics:
+        topics.discard("progress")
+    # Restrict overview matches to an actual overview question. "Alcovia" by
+    # itself cannot establish that an unrelated question has an answer.
+    if "programme" in terms and terms <= {
+        "what", "s", "is", "the", "a", "programme", "about", "tell", "me",
+        "how", "does", "it", "work", "long", "age", "ages", "for", "who", "last",
+    }:
+        topics.add("programme")
+    return topics
 
 
-def search(faqs: list, query: str, limit: int = 3) -> list:
-    wanted = tokens(query)
-    scored = []
-    for faq in faqs:
-        q_tokens = tokens(faq["question"])
-        q_hits = wanted & q_tokens
-        a_hits = (wanted & tokens(faq["answer"] + " " + faq.get("category", ""))) - q_hits
-        score = sum(1 if w in GENERIC else 3 for w in q_hits) + len(a_hits)
-        if q_hits or len(a_hits) >= 2:
-            coverage = len(q_hits) / max(len(q_tokens), 1)  # tie-break: the more specific question wins
-            scored.append((score, coverage, faq))
-    if not scored:
+def search(faqs: list, query: str) -> list:
+    wanted = _topics(query)
+    if not wanted:
         return []
-    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    best = scored[0][0]
-    return [faq for score, _, faq in scored if score * 2 >= best][:limit]
+    matches = []
+    for faq in faqs:
+        topics = _topics(faq["question"])
+        overlap = wanted & topics
+        if overlap:
+            # More matching topics first, then prefer the more specific question.
+            matches.append(((len(overlap), len(overlap) / len(topics)), faq))
+    matches.sort(key=lambda item: item[0], reverse=True)
+    if not matches or (len(matches) > 1 and matches[0][0] == matches[1][0]):
+        return []
+    return [matches[0][1]]

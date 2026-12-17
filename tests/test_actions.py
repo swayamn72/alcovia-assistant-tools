@@ -1,5 +1,8 @@
 """Action tools change a real family's week: what must happen, and what must be refused."""
-from helpers import ToolTestCase
+from datetime import timedelta
+from unittest.mock import patch
+
+from tests.helpers import ToolTestCase
 
 NEW = "2026-12-28T17:30:00+05:30"
 
@@ -97,6 +100,27 @@ class RescheduleTests(ToolTestCase):
     def test_same_time_rejected(self):
         self.reschedule("P014", "S005", "2026-12-29T16:30:00+05:30", code="invalid_request")
 
+    def test_malformed_datetimes_never_move_the_session(self):
+        for when in ("2026-12-28", "2026-12-28+17:30", "2026-12-28T12:00+02:65",
+                     "2026-12-28T17:30:00+24:00", "9999-12-31T23:59:00"):
+            with self.subTest(when=when):
+                self.reschedule("P014", "S005", when, code="invalid_request")
+        self.assertEqual(self.actions(), [])
+
+    def test_exact_notice_and_end_of_day_are_inclusive(self):
+        self.store.sessions["S005"]["start"] = self.store.now + timedelta(hours=12)
+        self.reschedule("P014", "S005", "2026-12-28T20:15:01", code="invalid_request")
+        self.reschedule("P014", "S005", "2026-12-28T20:15:00")
+
+    def test_back_to_back_sessions_and_previously_cancelled_slot_are_allowed(self):
+        # S067 ends at 18:45. S009 would share S005's mentor, but was cancelled.
+        self.reschedule("P014", "S005", "2026-12-26T18:45:00")
+        self.reschedule("P014", "S005", "2026-12-23T18:00:00")
+
+    def test_break_is_based_on_indian_date_even_with_a_foreign_offset(self):
+        self.reschedule("P014", "S005", "2026-12-29T22:00:00-08:00", code="invalid_request")
+        self.reschedule("P014", "S005", "2027-01-03T22:00:00-08:00")
+
     def test_unknown_session_not_found(self):
         self.reschedule("P014", "S999", NEW, code="not_found")
 
@@ -107,6 +131,27 @@ class RescheduleTests(ToolTestCase):
 
 
 class EscalateAndFeedbackTests(ToolTestCase):
+    def test_log_failure_does_not_change_calendar_quota_or_ids(self):
+        old_start = self.store.sessions["S005"]["start"]
+        with patch("pathlib.Path.open", side_effect=OSError("disk full")):
+            self.err("invalid_request", "reschedule_session", "P014", session_id="S005", new_datetime=NEW)
+            self.err("invalid_request", "escalate_to_coach", "P014", reason="other", summary="call me")
+            self.err("invalid_request", "log_feedback", "P014", text="feedback")
+        self.assertEqual(self.store.sessions["S005"]["start"], old_start)
+        self.assertEqual(self.store.reschedules, [])
+        self.assertEqual((self.store.task_count, self.store.feedback_count), (0, 0))
+        self.assertEqual(self.actions(), [])
+
+    def test_misspelled_or_blank_target_does_not_default_to_only_child(self):
+        for args in ({"studentId": "ST002"}, {"student_id": "  "}, {"student_id": None}):
+            self.err("invalid_request", "log_feedback", "P001", text="private", **args)
+        self.assertEqual(self.actions(), [])
+
+    def test_caller_cannot_redirect_escalation_by_supplying_coach_id(self):
+        self.err("invalid_request", "escalate_to_coach", "P001", student_id="ST001", coach_id="C02",
+                 reason="other", summary="personal concern")
+        self.assertEqual(self.actions(), [])
+
     def test_escalation_goes_to_the_students_own_coach(self):
         task = self.ok("escalate_to_coach", "P004", student_id="ST006", reason="schedule_change", summary="x")["task"]
         self.assertEqual(task["coach_id"], "C02")  # ST006's coach, not ST005's (C01)

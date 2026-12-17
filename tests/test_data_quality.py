@@ -1,7 +1,7 @@
 """Read tools on messy data: each test names the problem found in data/ and the expected answer."""
 import json
 
-from helpers import DATA, ToolTestCase
+from tests.helpers import DATA, ToolTestCase
 
 
 class SampleCallsTests(ToolTestCase):
@@ -97,6 +97,11 @@ class RoadmapTests(ToolTestCase):
     def test_roadmap_without_conflicts_has_no_notes(self):
         self.assertNotIn("notes", self.ok("get_roadmap", "ST001", student_id="ST001"))
 
+    def test_confirming_a_milestone_does_not_raise_a_false_conflict(self):
+        log = next(e for e in self.store.progress if e["log_id"] == "L057")
+        log["text"] = "'Build the first prototype' was completed and approved."
+        self.assertNotIn("notes", self.ok("get_roadmap", "ST002"))
+
 
 class ProgressTests(ToolTestCase):
     def entries(self, caller, sid, **rng):
@@ -124,6 +129,8 @@ class ProgressTests(ToolTestCase):
         self.assertEqual(self.entries("P015", "ST015"), [])
 
     def test_bad_ranges_are_rejected(self):
+        for start in ("20261201", "2026-W50-2", "2026-02-29", "", None):
+            self.err("invalid_request", "get_progress", "ST001", **{"from": start})
         self.err("invalid_request", "get_progress", "ST001", student_id="ST001", **{"from": "2026-12-10", "to": "2026-12-01"})
         self.err("invalid_request", "get_progress", "ST001", student_id="ST001", **{"from": "last week"})
         self.err("invalid_request", "get_progress", "ST001", student_id="ST001", **{"from": "07/12/2026"})
@@ -148,7 +155,24 @@ class FaqTests(ToolTestCase):
     def test_paraphrases_find_the_right_entry(self):
         cases = {
             "is there a break over christmas": "F016",
-            "how much does the programme cost": "F014",
+            "can we pay in installments": "F014",
+            "UPI": "F014",
+            "how many reschedules a month": "F017",
+            "rescheduling policy": "F017",
+            "how much notice to move a mentor session": "F017",
+            "can I change my session time": "F017",
+            "can I get my money back": "F018",
+            "what's the programme duration": "F001",
+            "how long are coach check-ins": "F004",
+            "mentor session duration": "F004",
+            "how do I contact support": "F022",
+            "how do I get in touch with my coach via the app": "F006",
+            "how long does it take to switch mentors": "F010",
+            "can I get a refund of my payment": "F018",
+            "how many times can a session be moved": "F017",
+            "does Alcovia help with college applications": "F024",
+            "where can I get the app link": "F008",
+            "what are the WhatsApp hours": "F022",
             "can my son switch mentors": "F010",
             "what happens if he misses a session": "F005",
             "when are the workshops": "F009",
@@ -161,11 +185,24 @@ class FaqTests(ToolTestCase):
                 self.assertEqual(self.first(query), faq_id)
 
     def test_unanswerable_question_returns_nothing(self):
-        for query in ("How do I become an astronaut?", "what's the weather today", "how do I"):
+        # F014 covers payment methods. It gives no price. F004 gives no recording policy.
+        for query in ("How do I become an astronaut?", "what's the weather today", "how do I",
+                      "How much does the programme cost?", "Can I record my mentor session?",
+                      "Is the programme available in Hindi?", "Can students get scholarships?",
+                      "Are sessions online?", "Does Alcovia guarantee college admission?", "policy"):
             with self.subTest(query=query):
                 data = self.ok("search_faqs", "P001", query=query)
                 self.assertEqual(data["results"], [])
                 self.assertIn("message", data)
+
+    def test_every_current_question_returns_its_own_answer_first(self):
+        raw = json.loads((DATA / "faqs.json").read_text(encoding="utf-8"))
+        for faq in raw:
+            if faq["faq_id"] in {"F002", "F003"}:
+                continue
+            caller = "C01" if faq["audience"] == "internal" else "P001"
+            with self.subTest(faq=faq["faq_id"]):
+                self.assertEqual(self.first(faq["question"], caller), faq["faq_id"])
 
     def test_empty_query_is_invalid(self):
         self.err("invalid_request", "search_faqs", "ST001", query="   ")

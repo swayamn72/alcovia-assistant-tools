@@ -12,6 +12,12 @@ DATA = ROOT / "data"
 ROLE_BY_PREFIX = {"ST": "teen", "P": "parent", "C": "coach"}
 
 
+def temporary_log():
+    # Close the handle before Store reopens the file on Windows.
+    with tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False) as log:
+        return Path(log.name)
+
+
 def role_of(caller_id):
     return "teen" if caller_id.startswith("ST") else ROLE_BY_PREFIX[caller_id[0]]
 
@@ -20,12 +26,9 @@ class ToolTestCase(unittest.TestCase):
     """Fresh dataset and empty action log for every test."""
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.log_path = Path(self._tmp.name) / "actions_log.jsonl"
+        self.log_path = temporary_log()
+        self.addCleanup(self.log_path.unlink, missing_ok=True)
         self.store = Store(DATA, self.log_path)
-
-    def tearDown(self):
-        self._tmp.cleanup()
 
     def call(self, tool, caller_id, role=None, **args):
         return call_tool(self.store, tool, {"caller_id": caller_id, "role": role_of(caller_id) if role is None else role, "args": args})

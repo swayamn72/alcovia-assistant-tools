@@ -18,7 +18,11 @@ ROLES = ("teen", "parent", "coach")
 class Caller:
     caller_id: str
     role: str
-    student_ids: frozenset
+    student_ids: frozenset[str]
+
+    def can_read_faq(self, faq: dict) -> bool:
+        audience = faq.get("audience")
+        return audience == "all" or (audience == "internal" and self.role == "coach")
 
 
 def identify(store: Store, caller_id, role) -> Caller:
@@ -29,6 +33,8 @@ def identify(store: Store, caller_id, role) -> Caller:
     role = role.strip().lower()
     cid = caller_id.strip().upper()
 
+    if not caller_id.strip().isascii():
+        raise ToolError(FORBIDDEN, "Invalid caller identity.")
     if role == "teen" and cid in store.students:
         allowed = {cid}
     elif role == "parent" and cid in store.parents:
@@ -42,31 +48,51 @@ def identify(store: Store, caller_id, role) -> Caller:
             if sid in store.students and store.students[sid]["coach_id"] == cid
         }
     else:
-        raise ToolError(FORBIDDEN, f"No {role} account with id {caller_id!r}. The caller identity is not valid.")
+        raise ToolError(FORBIDDEN, "The caller id and role do not match an account.")
     return Caller(cid, role, frozenset(allowed))
 
 
 def resolve_student(store: Store, caller: Caller, value) -> str:
     """Turn the student_id argument into a student this caller may act for, or refuse."""
-    if value is None or (isinstance(value, str) and not value.strip()):
+    if value is None:
         if len(caller.student_ids) == 1:
             return next(iter(caller.student_ids))
+        if not caller.student_ids:
+            raise ToolError(FORBIDDEN, "This caller has no linked students.")
         options = ", ".join(
             f"{store.students[s]['name']} ({s})" for s in sorted(caller.student_ids)
-        ) or "none"
+        )
         raise ToolError(
             NEEDS_CLARIFICATION,
             f"Which student? Ask the user, then pass student_id. Students this caller can act for: {options}.",
         )
-    if not isinstance(value, str):
-        raise ToolError(INVALID_REQUEST, "student_id must be a string such as 'ST012'.")
+    if not isinstance(value, str) or not value.strip() or not value.strip().isascii():
+        raise ToolError(INVALID_REQUEST, "Use a student_id such as 'ST012' from list_students.")
     sid = value.strip().upper()
     if sid not in store.students:
         raise ToolError(
             NOT_FOUND,
-            f"No student with id {value!r}. student_id looks like 'ST012'; "
-            "use list_students (optionally with name) to find it.",
+            "Unknown student_id. Use list_students with a name to find the id.",
         )
     if sid not in caller.student_ids:
-        raise ToolError(FORBIDDEN, f"This caller is not allowed to see or act for student {sid}. Do not retry.")
+        raise ToolError(FORBIDDEN, "This caller cannot access that student. Do not retry.")
     return sid
+
+
+def resolve_session(store: Store, caller: Caller, session_id: str) -> dict:
+    """The stored owner decides access, even when a caller knows another session's id."""
+    session = store.sessions.get(session_id.upper()) if session_id.isascii() else None
+    if session is None:
+        raise ToolError(NOT_FOUND, "Unknown session_id. Use list_sessions to find it.")
+    if session["student_id"] not in caller.student_ids:
+        raise ToolError(FORBIDDEN, "This caller cannot change that session. Do not retry.")
+    return session
+
+
+def assigned_coach(store: Store, student_id: str) -> str:
+    """Do not route a family's private summary through a one-sided assignment."""
+    coach_id = store.students[student_id]["coach_id"]
+    coach = store.coaches.get(coach_id)
+    if not coach or student_id not in coach["student_ids"]:
+        raise ToolError(NOT_FOUND, "No confirmed coach assignment. Contact programme support.")
+    return coach_id
